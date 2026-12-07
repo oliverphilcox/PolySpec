@@ -216,11 +216,10 @@ class BSpecTemplate():
             self.unique_bin_ids = np.unique(self.k_triplet_ids[:,3])
             self.n_binned = len(self.unique_bin_ids)
             for i in range(self.nbin3d):
-                ki, kj, kk = self.k_bin_means[self.k_triplet_ids[i,:3]]
                 ibin, jbin, kbin = self.k_triplet_ids[i,:3]
 
-                # Check triangle conditions
-                if not (ki>=np.abs(kj-kk)-1e-8 and ki<=kj+kk+1e-8):
+                # Check triangle conditions (the bin cube must intersect the triangle region)
+                if not (self.k_bin_edges[kbin]<(self.k_bin_edges[ibin+1]+self.k_bin_edges[jbin+1])*(1-1e-8)):
                     raise Exception("Configuration %d with indices (%d,%d,%d) doesn't satisfy the triangle condition!"%(i,ibin,jbin,kbin))
                     
                 if ibin==jbin and jbin==kbin:
