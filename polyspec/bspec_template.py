@@ -3,6 +3,8 @@
 
 import numpy as np
 import time
+from concurrent.futures import ThreadPoolExecutor
+from collections import deque
 from scipy.special import gamma, p_roots, legendre_p_all
 from .base import greedy_schur
 from .cython.k_integrals import *
@@ -1557,9 +1559,6 @@ class BSpecTemplate():
                     def mult(i,j,index):
                         return self.utils.multiply(get_map(i,index),get_map(j,index))
 
-                    def mult_bin(i,j,index):
-                        return self.utils.multiply(F_bin_maps[index,i],F_bin_maps[index,j])
-
                     def transform(prod_map, k):
                         if k==-2:
                             filt = self.flXs_m2
@@ -1648,45 +1647,42 @@ class BSpecTemplate():
                     elif t=='binned':
                         if verb and (radial_index==0): print("Computing Q-derivative for the binned bispectrum")
                             
-                        # Define all possible pairs of bins
-                        unique_pairs12 = np.unique(self.k_triplet_ids[:,[0,1]], axis=0)
-                        unique_pairs31 = np.unique(self.k_triplet_ids[:,[2,0]], axis=0)
-                        unique_pairs23 = np.unique(self.k_triplet_ids[:,[1,2]], axis=0)
-                        unique_pairs = np.unique(np.concatenate([unique_pairs12, unique_pairs23, unique_pairs31]), axis=0)
-                        
-                        # Iterate over pairs (to avoid recomputing harmonic transforms)
-                        for pair in unique_pairs:
-                            binA, binB = pair
-    
-                            # Compute possible third k-bin (symmetrizing over permutations)
-                            last_bins = []
-                            if pair in unique_pairs12:
-                                bin_indices = np.where((self.k_triplet_ids[:,[0,1]]==[binA,binB]).all(1))[0]
-                                for bin_index in bin_indices:
-                                    binC,bin_id = self.k_triplet_ids[bin_index,[2,3]]
-                                    last_bins.append([binC,bin_id,self.bin_degeneracy[bin_index]])
-                            if pair in unique_pairs31:
-                                bin_indices = np.where((self.k_triplet_ids[:,[2,0]]==[binA,binB]).all(1))[0]
-                                for bin_index in bin_indices:
-                                    binC,bin_id = self.k_triplet_ids[bin_index,[1,3]]
-                                    last_bins.append([binC,bin_id,self.bin_degeneracy[bin_index]])
-                            if pair in unique_pairs23:
-                                bin_indices = np.where((self.k_triplet_ids[:,[1,2]]==[binA,binB]).all(1))[0]
-                                for bin_index in bin_indices:
-                                    binC,bin_id = self.k_triplet_ids[bin_index,[0,3]]
-                                    last_bins.append([binC,bin_id,self.bin_degeneracy[bin_index]])
-                            
-                            # Count up how many times each pair occurred
-                            last_bins, counts = np.unique(last_bins,axis=0,return_counts=True)
-                            
-                            # Iterate over both the 11 and 22 pieces and compute output
-                            for index in [0,1]:
-                                # Compute harmonic transforms of the pairwise products
-                                prod_map_lm = np.asarray(self.base.to_lm_vec(mult_bin(binA, binB, index), lmax=self.lmax)[0,self.lminfilt], order='C')
-                                
-                                # Assemble output
-                                self.utils.assemble_binned_bispectrum_Q(last_bins.astype(np.int32), counts.astype(np.int32), prod_map_lm, self.flXs_bin, radial_index, self.r_weights[t], Qs[index], q_index)
-                            
+                        # Group the third k-bins by unordered pair (SHT[F_A F_B] is symmetric in A,B)
+                        if not hasattr(self, '_binned_pair_configs'):
+                            pair_lists = {}
+                            for bin_index in range(len(self.k_triplet_ids)):
+                                b1, b2, b3, bin_id = self.k_triplet_ids[bin_index]
+                                for binA, binB, binC in [(b1,b2,b3),(b3,b1,b2),(b2,b3,b1)]:
+                                    pair_lists.setdefault((min(binA,binB),max(binA,binB)),[]).append([binC,bin_id,self.bin_degeneracy[bin_index]])
+                            self._binned_pair_configs = []
+                            for pair in sorted(pair_lists):
+                                last_bins, counts = np.unique(pair_lists[pair],axis=0,return_counts=True)
+                                self._binned_pair_configs.append((pair[0], pair[1], np.ascontiguousarray(last_bins.astype(np.int32)), counts.astype(np.int32)))
+                            # Thread split: concurrent narrow SHT workers feeding one in-order assembler
+                            self._binned_asm_threads = max(1, self.base.nthreads//4)
+                            self._binned_sht_threads = min(8, self.base.nthreads)
+                            self._binned_workers = max(1, (self.base.nthreads-self._binned_asm_threads)//self._binned_sht_threads)
+                            self._binned_utils = fNL_utils(self._binned_asm_threads, self.N_r, self.base.l_arr.astype(np.int32), self.base.m_arr.astype(np.int32),
+                                                           self.ls.astype(np.int32), self.ms.astype(np.int32))
+
+                        def binned_pair_lm(binA, binB, index):
+                            prod_map = np.multiply(F_bin_maps[index,binA], F_bin_maps[index,binB])
+                            return np.asarray(self.base.to_lm_vec(prod_map, lmax=self.lmax, nthreads=self._binned_sht_threads)[0,self.lminfilt], order='C')
+
+                        # Iterate over pairs and both the 11 and 22 pieces, assembling in a fixed order
+                        tasks = [(ipair, index) for ipair in range(len(self._binned_pair_configs)) for index in [0,1]]
+                        with ThreadPoolExecutor(self._binned_workers) as executor:
+                            futures = deque()
+                            next_task = 0
+                            while next_task < len(tasks) or len(futures) > 0:
+                                while next_task < len(tasks) and len(futures) < 2*self._binned_workers:
+                                    ipair, index = tasks[next_task]
+                                    futures.append((ipair, index, executor.submit(binned_pair_lm, self._binned_pair_configs[ipair][0], self._binned_pair_configs[ipair][1], index)))
+                                    next_task += 1
+                                ipair, index, future = futures.popleft()
+                                prod_map_lm = future.result()
+                                self._binned_utils.assemble_binned_bispectrum_Q(self._binned_pair_configs[ipair][2], self._binned_pair_configs[ipair][3], prod_map_lm, self.flXs_bin, radial_index, self.r_weights[t], Qs[index], q_index)
+
                         # Update output index
                         q_index += self.n_binned
 

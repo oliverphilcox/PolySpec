@@ -200,7 +200,7 @@ class PolySpec():
                 return self.sht_lib.synthesis(alm=input_lm, lmax=lmax, spin=0, nthreads=self.nthreads, mmax=lmax, theta_interpol=False, **self.ducc_geom)
              
     @timer_func
-    def to_lm_vec(self, input_vec, spin=0, lmax=None):
+    def to_lm_vec(self, input_vec, spin=0, lmax=None, nthreads=None):
         """Convert a vector of spin-s maps to harmonic-space. 
 
         If spin!=0 this will return both +s and -s harmonics, and input_vec is expected to be [(+s)input(n), (-s)input(n)].
@@ -220,7 +220,7 @@ class PolySpec():
             
             elif self.backend == 'ducc':
                 norm_factor = np.pi / (3. * self.Nside**2)
-                out = self.sht_lib.adjoint_synthesis(lmax=lmax, spin=0, map=input_vec[:, None, :], nthreads=self.nthreads, mmax=lmax, theta_interpol=False, **self.ducc_geom)[:, 0, :]
+                out = self.sht_lib.adjoint_synthesis(lmax=lmax, spin=0, map=input_vec[:, None, :], nthreads=self.nthreads if nthreads is None else nthreads, mmax=lmax, theta_interpol=False, **self.ducc_geom)[:, 0, :]
                 out *= norm_factor
                 return out
 
