@@ -5,8 +5,8 @@ import numpy as np
 cimport numpy as np
 cimport cython
 from libc.math cimport abs, M_PI, sqrt
-from cython.parallel import prange
-from libc.stdlib cimport malloc, free
+from cython.parallel import prange, threadid
+from libc.stdlib cimport malloc, calloc, free
 
 cdef extern from "<complex.h>" namespace "std" nogil:
     double complex pow(double complex, double complex)
@@ -277,6 +277,94 @@ cdef class fNL_utils:
         free(tail)
         free(next_trip)
                         
+    @cython.boundscheck(False)
+    @cython.wraparound(False)
+    @cython.cdivision(True)
+    cpdef void assemble_b3_binned_tiled(self, int[:] trip_out, int[:,::1] k_triplet_ids, int[:] bin_degeneracy, double[:] b3_num, int index, double A_pix, double[:] r_weights, double[:,:,::1] proc_maps, int block):
+        """Assemble the cubic term of the binned bispectrum output, summing all triplets over cache-sized pixel blocks."""
+        cdef int ntrip = k_triplet_ids.shape[0], nr = proc_maps.shape[1], npix = proc_maps.shape[2]
+        cdef int nblock = (npix+block-1)//block, nth = self.nthreads
+        cdef double base_prefactor = 3.0/5.0 * 6.0 * A_pix
+        cdef int iblock, tid, ir, itrip, ipix, p0, p1, b1, b2, b3, ith
+        cdef size_t iacc
+        cdef double tmp_sum, out
+        cdef double *acc = <double *> calloc(<size_t>nth*ntrip*nr, sizeof(double))
+        if acc == NULL:
+            raise MemoryError("Failed to allocate accumulators")
+
+        # Per-thread partial pixel sums for each (triplet, radius)
+        for iblock in prange(nblock, schedule='static', num_threads=nth, nogil=True):
+            tid = threadid()
+            p0 = iblock*block
+            p1 = p0+block
+            if p1 > npix:
+                p1 = npix
+            for ir in xrange(nr):
+                for itrip in xrange(ntrip):
+                    b1 = k_triplet_ids[itrip, 0]
+                    b2 = k_triplet_ids[itrip, 1]
+                    b3 = k_triplet_ids[itrip, 2]
+                    tmp_sum = 0.
+                    for ipix in xrange(p0, p1):
+                        tmp_sum = tmp_sum + proc_maps[b1,ir,ipix]*proc_maps[b2,ir,ipix]*proc_maps[b3,ir,ipix]
+                    iacc = (<size_t>tid*ntrip+itrip)*nr+ir
+                    acc[iacc] = acc[iacc] + tmp_sum
+
+        # Reduce over threads and radii
+        for itrip in range(ntrip):
+            out = 0.
+            for ir in range(nr):
+                tmp_sum = 0.
+                for ith in range(nth):
+                    tmp_sum = tmp_sum + acc[(<size_t>ith*ntrip+itrip)*nr+ir]
+                out = out + r_weights[ir]*tmp_sum
+            b3_num[index+trip_out[itrip]] = b3_num[index+trip_out[itrip]] + base_prefactor/bin_degeneracy[itrip]*out
+        free(acc)
+
+    @cython.boundscheck(False)
+    @cython.wraparound(False)
+    @cython.cdivision(True)
+    cpdef void assemble_b1_binned_tiled(self, int[:] trip_out, int[:,::1] k_triplet_ids, int[:] bin_degeneracy, double[:] b1_num, int index, double A_pix, int N_it, double[:] r_weights, double[:,:,::1] proc_maps, double[:,:,::1] sim_proc_maps, int block):
+        """Assemble the linear term of the binned bispectrum output, summing all triplets over cache-sized pixel blocks."""
+        cdef int ntrip = k_triplet_ids.shape[0], nr = proc_maps.shape[1], npix = proc_maps.shape[2]
+        cdef int nblock = (npix+block-1)//block, nth = self.nthreads
+        cdef double base_prefactor = -3.0/5.0*6.0 * A_pix / N_it
+        cdef int iblock, tid, ir, itrip, ipix, p0, p1, b1, b2, b3, ith
+        cdef size_t iacc
+        cdef double tmp_sum, out
+        cdef double *acc = <double *> calloc(<size_t>nth*ntrip*nr, sizeof(double))
+        if acc == NULL:
+            raise MemoryError("Failed to allocate accumulators")
+
+        # Per-thread partial pixel sums for each (triplet, radius)
+        for iblock in prange(nblock, schedule='static', num_threads=nth, nogil=True):
+            tid = threadid()
+            p0 = iblock*block
+            p1 = p0+block
+            if p1 > npix:
+                p1 = npix
+            for ir in xrange(nr):
+                for itrip in xrange(ntrip):
+                    b1 = k_triplet_ids[itrip, 0]
+                    b2 = k_triplet_ids[itrip, 1]
+                    b3 = k_triplet_ids[itrip, 2]
+                    tmp_sum = 0.
+                    for ipix in xrange(p0, p1):
+                        tmp_sum = tmp_sum + (proc_maps[b1,ir,ipix]*sim_proc_maps[b2,ir,ipix]*sim_proc_maps[b3,ir,ipix]+sim_proc_maps[b1,ir,ipix]*proc_maps[b2,ir,ipix]*sim_proc_maps[b3,ir,ipix]+sim_proc_maps[b1,ir,ipix]*sim_proc_maps[b2,ir,ipix]*proc_maps[b3,ir,ipix])
+                    iacc = (<size_t>tid*ntrip+itrip)*nr+ir
+                    acc[iacc] = acc[iacc] + tmp_sum
+
+        # Reduce over threads and radii
+        for itrip in range(ntrip):
+            out = 0.
+            for ir in range(nr):
+                tmp_sum = 0.
+                for ith in range(nth):
+                    tmp_sum = tmp_sum + acc[(<size_t>ith*ntrip+itrip)*nr+ir]
+                out = out + r_weights[ir]*tmp_sum
+            b1_num[index+trip_out[itrip]] = b1_num[index+trip_out[itrip]] + base_prefactor/bin_degeneracy[itrip]*out
+        free(acc)
+
     @cython.boundscheck(False)
     @cython.wraparound(False)
     @cython.cdivision(True)

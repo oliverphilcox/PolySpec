@@ -506,6 +506,11 @@ class BSpecTemplate():
         else:
             return self.base.to_map_vec(summ, output_spin=spin, lmax=self.lmax)
         
+    def _compute_bin_maps(self, h_lm_filt, r_slice):
+        """Compute the binned F maps for the radial sampling points in r_slice, with shape (nbin1d, n_r, Npix)."""
+        flXs_flat = self.flXs_bin[:,:,r_slice,:].transpose(0, 1, 3, 2).reshape(self.flXs_bin.shape[0], self.flXs_bin.shape[1], -1)
+        return self._compute_weighted_maps(h_lm_filt, np.ascontiguousarray(flXs_flat)).reshape(self.nbin1d, -1, self.base.Npix)
+
     @_timer_func('map_transforms')
     def _compute_weighted_map_single(self, h_lm_filt, flX_arr, radial_index, spin=0):
         """
@@ -708,8 +713,10 @@ class BSpecTemplate():
         if 'f_p4' in self.to_compute:
             output['f_p4'] = self._compute_weighted_maps(input_map, self.flXs_p4)
 
-        # Compute binned maps
-        if 'f_bin' in self.to_compute:
+        # Compute binned maps (in radial chunks later if bin_r_chunk is set)
+        if 'f_bin' in self.to_compute and getattr(self, 'bin_r_chunk', 0):
+            output['h_lm'] = input_map
+        elif 'f_bin' in self.to_compute:
             # Flatten all bins to one dimension
             flXs_flat = self.flXs_bin.transpose(0, 1, 3, 2).reshape(self.flXs_bin.shape[0], self.flXs_bin.shape[1], -1)
             # Assemble output and reshape
@@ -1080,13 +1087,19 @@ class BSpecTemplate():
                 # Binned bispectra
                 print("Computing binned template")
                 t_init = time.time()
-                self.utils.assemble_b3_binned(self.unique_bin_ids.astype(np.int32), self.k_triplet_ids.astype(np.int32), self.bin_degeneracy.astype(np.int32), b3_num, index, self.base.A_pix, self.r_weights[t], proc_maps['f_bin'])
+                if getattr(self, 'bin_r_chunk', 0):
+                    for r0 in range(0, self.N_r, self.bin_r_chunk):
+                        r_slice = slice(r0, min(r0+self.bin_r_chunk, self.N_r))
+                        self.utils.assemble_b3_binned_tiled(np.searchsorted(self.unique_bin_ids, self.k_triplet_ids[:,3]).astype(np.int32), self.k_triplet_ids.astype(np.int32), self.bin_degeneracy.astype(np.int32), b3_num, index, self.base.A_pix, np.ascontiguousarray(self.r_weights[t][r_slice]), self._compute_bin_maps(h_data_lm, r_slice), 1024)
+                else:
+                    self.utils.assemble_b3_binned(self.unique_bin_ids.astype(np.int32), self.k_triplet_ids.astype(np.int32), self.bin_degeneracy.astype(np.int32), b3_num, index, self.base.A_pix, self.r_weights[t], proc_maps['f_bin'])
                 index += len(self.unique_bin_ids)
                 self.timers['fNL_summation'] += time.time()-t_init
 
         if include_linear_term:
 
             # Iterate over simulations
+            bin_h_lms = []
             for isim in range(self.N_it):
                 if verb: print("# Assembling bispectrum linear term for simulation %d of %d"%(isim+1,self.N_it))
 
@@ -1209,9 +1222,23 @@ class BSpecTemplate():
                     elif t=='binned':
 
                         t_init = time.time()
-                        self.utils.assemble_b1_binned(self.unique_bin_ids.astype(np.int32), self.k_triplet_ids.astype(np.int32), self.bin_degeneracy.astype(np.int32), b1_num, index, self.base.A_pix, self.N_it, self.r_weights[t], proc_maps['f_bin'], this_proc_maps['f_bin'])
+                        if getattr(self, 'bin_r_chunk', 0):
+                            bin_index = index
+                            bin_h_lms.append(this_proc_maps['h_lm'])
+                        else:
+                            self.utils.assemble_b1_binned(self.unique_bin_ids.astype(np.int32), self.k_triplet_ids.astype(np.int32), self.bin_degeneracy.astype(np.int32), b1_num, index, self.base.A_pix, self.N_it, self.r_weights[t], proc_maps['f_bin'], this_proc_maps['f_bin'])
                         index += len(self.unique_bin_ids)
                         self.timers['fNL_summation'] += time.time()-t_init
+
+            # Binned linear term in radial chunks
+            if len(bin_h_lms) > 0:
+                t_init = time.time()
+                for r0 in range(0, self.N_r, self.bin_r_chunk):
+                    r_slice = slice(r0, min(r0+self.bin_r_chunk, self.N_r))
+                    data_bin_maps = self._compute_bin_maps(h_data_lm, r_slice)
+                    for isim in range(self.N_it):
+                        self.utils.assemble_b1_binned_tiled(np.searchsorted(self.unique_bin_ids, self.k_triplet_ids[:,3]).astype(np.int32), self.k_triplet_ids.astype(np.int32), self.bin_degeneracy.astype(np.int32), b1_num, bin_index, self.base.A_pix, self.N_it, np.ascontiguousarray(self.r_weights['binned'][r_slice]), data_bin_maps, self._compute_bin_maps(bin_h_lms[isim], r_slice), 1024)
+                self.timers['fNL_summation'] += time.time()-t_init
                 
         if include_linear_term:
             b_num = b3_num+b1_num
