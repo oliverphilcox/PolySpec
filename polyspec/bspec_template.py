@@ -1090,7 +1090,10 @@ class BSpecTemplate():
                 if getattr(self, 'bin_r_chunk', 0):
                     for r0 in range(0, self.N_r, self.bin_r_chunk):
                         r_slice = slice(r0, min(r0+self.bin_r_chunk, self.N_r))
-                        self.utils.assemble_b3_binned_tiled(np.searchsorted(self.unique_bin_ids, self.k_triplet_ids[:,3]).astype(np.int32), self.k_triplet_ids.astype(np.int32), self.bin_degeneracy.astype(np.int32), b3_num, index, self.base.A_pix, np.ascontiguousarray(self.r_weights[t][r_slice]), self._compute_bin_maps(h_data_lm, r_slice), 1024)
+                        t_maps = time.time()
+                        bin_maps = self._compute_bin_maps(h_data_lm, r_slice)
+                        t_init += time.time()-t_maps
+                        self.utils.assemble_b3_binned_tiled(np.searchsorted(self.unique_bin_ids, self.k_triplet_ids[:,3]).astype(np.int32), self.k_triplet_ids.astype(np.int32), self.bin_degeneracy.astype(np.int32), b3_num, index, self.base.A_pix, np.ascontiguousarray(self.r_weights[t][r_slice]), bin_maps, 1024)
                 else:
                     self.utils.assemble_b3_binned(self.unique_bin_ids.astype(np.int32), self.k_triplet_ids.astype(np.int32), self.bin_degeneracy.astype(np.int32), b3_num, index, self.base.A_pix, self.r_weights[t], proc_maps['f_bin'])
                 index += len(self.unique_bin_ids)
@@ -1235,9 +1238,14 @@ class BSpecTemplate():
                 t_init = time.time()
                 for r0 in range(0, self.N_r, self.bin_r_chunk):
                     r_slice = slice(r0, min(r0+self.bin_r_chunk, self.N_r))
+                    t_maps = time.time()
                     data_bin_maps = self._compute_bin_maps(h_data_lm, r_slice)
+                    t_init += time.time()-t_maps
                     for isim in range(self.N_it):
-                        self.utils.assemble_b1_binned_tiled(np.searchsorted(self.unique_bin_ids, self.k_triplet_ids[:,3]).astype(np.int32), self.k_triplet_ids.astype(np.int32), self.bin_degeneracy.astype(np.int32), b1_num, bin_index, self.base.A_pix, self.N_it, np.ascontiguousarray(self.r_weights['binned'][r_slice]), data_bin_maps, self._compute_bin_maps(bin_h_lms[isim], r_slice), 1024)
+                        t_maps = time.time()
+                        sim_bin_maps = self._compute_bin_maps(bin_h_lms[isim], r_slice)
+                        t_init += time.time()-t_maps
+                        self.utils.assemble_b1_binned_tiled(np.searchsorted(self.unique_bin_ids, self.k_triplet_ids[:,3]).astype(np.int32), self.k_triplet_ids.astype(np.int32), self.bin_degeneracy.astype(np.int32), b1_num, bin_index, self.base.A_pix, self.N_it, np.ascontiguousarray(self.r_weights['binned'][r_slice]), data_bin_maps, sim_bin_maps, 1024)
                 self.timers['fNL_summation'] += time.time()-t_init
                 
         if include_linear_term:
