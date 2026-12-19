@@ -3,6 +3,7 @@
 
 import numpy as np
 import time
+import os
 from concurrent.futures import ThreadPoolExecutor
 from collections import deque
 from scipy.special import gamma, p_roots, legendre_p_all
@@ -506,6 +507,19 @@ class BSpecTemplate():
         else:
             return self.base.to_map_vec(summ, output_spin=spin, lmax=self.lmax)
         
+    @_timer_func('map_transforms')
+    def _compute_weighted_maps_rings(self, h_lm_filt, flX_arr, ring_start, ring_end, summ, map_out):
+        """
+        Compute [Sum_lm Y_lm(n) f_l^X(i) h_lm^X] maps for each sampling point i, as in _compute_weighted_maps, but only for the pixels in HEALPix rings ring_start to ring_end-1.
+        The harmonic coefficients and maps are written into the preallocated arrays summ, with shape (n_i, len(lminfilt)), and map_out, with shape (n_i, 1, >=Npix in the rings).
+        """
+        self.utils.apply_fl_weights_full(flX_arr, h_lm_filt, 1., summ)
+        geom = self.base.ducc_geom
+        self.base.n_SHTs_reverse += len(summ)
+        return self.base.sht_lib.synthesis(alm=summ[:,None,:], lmax=self.lmax, spin=0, nthreads=self.base.nthreads, mmax=self.lmax, theta_interpol=False,
+                                           theta=geom['theta'][ring_start:ring_end], nphi=geom['nphi'][ring_start:ring_end], phi0=geom['phi0'][ring_start:ring_end],
+                                           ringstart=geom['ringstart'][ring_start:ring_end]-geom['ringstart'][ring_start], map=map_out)[:,0,:]
+
     def _compute_bin_maps(self, h_lm_filt, r_slice):
         """Compute the binned F maps for the radial sampling points in r_slice, with shape (nbin1d, n_r, Npix)."""
         flXs_flat = self.flXs_bin[:,:,r_slice,:].transpose(0, 1, 3, 2).reshape(self.flXs_bin.shape[0], self.flXs_bin.shape[1], -1)
@@ -1257,6 +1271,167 @@ class BSpecTemplate():
             return b_num, b3_num
         else:
             return b_num
+
+    @_timer_func('numerator')
+    def Bl_numerator_batch(self, data_lms, sim_lms, n_ring_chunks=4, group_size=10, pix_block=64, checkpoint=None, verb=False):
+        """
+        Compute the numerators (cubic plus linear terms) for a batch of S^-1-filtered datasets, with the linear term estimated from a set of S^-1-filtered bias simulations.
+
+        For each dataset this is equivalent to Bl_numerator(data, include_linear_term=True, input_type='Sinv_map') with the bias simulations sim_lms, for the fNL-loc, fNL-eq, fNL-orth, isw-lensing and binned templates.
+        The products of bias-simulation maps are summed in pixel space before contracting with each dataset, so the cost scales as len(data_lms)+len(sim_lms), rather than their product.
+        Maps are synthesized for one radial sampling point and one block of HEALPix rings (n_ring_chunks per map) at a time, for group_size datasets or simulations at once, and summed over cache-sized blocks of pix_block pixels.
+
+        If checkpoint is a filename, the pixel sums are saved there after each radial sampling point, and a run is resumed from it if it exists.
+
+        Returns the full numerators and the cubic terms, each with shape (len(data_lms), total_size).
+        """
+        assert self.base.backend=='ducc', "Bl_numerator_batch requires the ducc backend"
+        N_data, N_sims = len(data_lms), len(sim_lms)
+        for h_lm in list(data_lms)+list(sim_lms):
+            assert h_lm.shape[1]==self.lminfilt.sum(), "S^-1.data has the wrong shape!"
+
+        # Define the maps (families) and cubic terms c * Sum_r w(r) Sum_n X(n,r)Y(n,r)Z(n,r) for each template
+        fam_names = [f for f in ['f_m1','f_p0','f_p1','f_p2'] if f in self.to_compute]
+        fam_index = {f: i for i, f in enumerate(fam_names)}
+        n_fam = len(fam_names)+('binned' in self.templates)*self.nbin1d
+        term_out, term_coef, term_legs, term_temp = [], [], [], []
+        index, isw_index = 0, None
+        for t in self.templates:
+            if t in ['fNL-loc','fNL-eq','fNL-orth']:
+                if t=='fNL-loc':
+                    t_terms = [(1.,('f_m1','f_m1','f_p2'))]
+                elif t=='fNL-eq':
+                    t_terms = [(6.,('f_p1','f_p0','f_m1')),(-3.,('f_m1','f_m1','f_p2')),(-2.,('f_p0','f_p0','f_p0'))]
+                else:
+                    t_terms = [(18.,('f_p1','f_p0','f_m1')),(-9.,('f_m1','f_m1','f_p2')),(-8.,('f_p0','f_p0','f_p0'))]
+                for coef, legs in t_terms:
+                    term_out.append(index); term_coef.append(3./5.*coef*self.base.A_pix); term_legs.append([fam_index[f] for f in legs]); term_temp.append(t)
+                index += 1
+            elif t=='isw-lensing':
+                isw_index = index
+                index += 1
+            elif t=='binned':
+                trip_out = np.searchsorted(self.unique_bin_ids, self.k_triplet_ids[:,3])
+                for itrip in range(len(self.k_triplet_ids)):
+                    term_out.append(index+trip_out[itrip]); term_coef.append(3./5.*6.*self.base.A_pix/self.bin_degeneracy[itrip])
+                    term_legs.append([len(fam_names)+b for b in self.k_triplet_ids[itrip,:3]]); term_temp.append(t)
+                index += len(self.unique_bin_ids)
+            else:
+                raise NotImplementedError("Bl_numerator_batch does not support template %s"%t)
+        term_out, term_coef = np.asarray(term_out), np.asarray(term_coef)
+        term_legs = np.ascontiguousarray(term_legs, dtype=np.int32)
+
+        # Define the pairs of maps entering the linear term
+        pair_index = {}
+        term_pairs = np.zeros((len(term_legs),3), dtype=np.int32)
+        for it, (X, Y, Z) in enumerate(term_legs):
+            for j, pair in enumerate([(Y,Z),(X,Z),(X,Y)]):
+                term_pairs[it,j] = pair_index.setdefault(tuple(sorted(pair)), len(pair_index))
+        pairs = np.ascontiguousarray(sorted(pair_index, key=pair_index.get), dtype=np.int32)
+
+        # Define blocks of HEALPix rings with similar numbers of pixels
+        geom = self.base.ducc_geom
+        ring_edges = np.unique(np.searchsorted(geom['ringstart'], np.linspace(0, self.base.Npix, n_ring_chunks+1)[:-1]).tolist()+[len(geom['theta'])])
+        npix_max = max(int(geom['ringstart'][i1-1]+geom['nphi'][i1-1]-geom['ringstart'][i0]) for i0, i1 in zip(ring_edges[:-1], ring_edges[1:]))
+        n_block_max = (npix_max+pix_block-1)//pix_block
+
+        # Work arrays, allocated once and reused for each radius and block of rings
+        summ_buf = np.empty((n_fam, len(self.lminfilt)), dtype=np.complex128)
+        map_buf = np.empty((n_fam, 1, npix_max))
+        M_buf = np.empty((n_block_max, len(pairs), pix_block))
+        block_bufs = {}
+
+        # Pixel sums of the cubic and linear terms for each dataset, term and radius
+        sum3 = np.zeros((N_data, len(term_legs), self.N_r))
+        sum1 = np.zeros((N_data, len(term_legs), self.N_r))
+        ir_start = 0
+        if checkpoint is not None and os.path.exists(checkpoint):
+            ckpt = np.load(checkpoint)
+            assert ckpt['sum3'].shape==sum3.shape and ckpt['N_sims']==N_sims, "Checkpoint does not match this run!"
+            sum3, sum1, ir_start = ckpt['sum3'], ckpt['sum1'], int(ckpt['ir_done'])+1
+            if verb: print("Resuming from radial index %d"%(ir_start+1), flush=True)
+        t_start = time.time()
+        for ir in range(ir_start, self.N_r):
+            if verb: print("Radial index %d of %d (%.1f s)"%(ir+1, self.N_r, time.time()-t_start), flush=True)
+            flX_r = [getattr(self, 'flXs_'+f[2:])[:,:,ir] for f in fam_names]
+            if 'binned' in self.templates:
+                flX_r += [self.flXs_bin[:,:,ir,:]]
+            flX_r = np.ascontiguousarray(np.concatenate([f.reshape(f.shape[0], f.shape[1], -1) for f in flX_r], axis=2))
+            for ic in range(len(ring_edges)-1):
+                i0, i1 = ring_edges[ic], ring_edges[ic+1]
+                npix_c = int(geom['ringstart'][i1-1]+geom['nphi'][i1-1]-geom['ringstart'][i0])
+                n_block = (npix_c+pix_block-1)//pix_block
+
+                def maps_by_block(h_lms):
+                    # Maps for a group of datasets, stored by pixel block as [block, dataset, map, pixel]
+                    if len(h_lms) not in block_bufs:
+                        block_bufs[len(h_lms)] = np.empty((n_block_max, len(h_lms), n_fam, pix_block))
+                    out = block_bufs[len(h_lms)][:n_block]
+                    for i, h_lm in enumerate(h_lms):
+                        self.utils.maps_to_blocks(self._compute_weighted_maps_rings(h_lm, flX_r, i0, i1, summ_buf, map_buf)[:,:npix_c], out, i)
+                    return out
+
+                # Sum products of bias-simulation maps
+                M = M_buf[:n_block]
+                for g0 in range(0, N_sims, group_size):
+                    S = maps_by_block(sim_lms[g0:g0+group_size])
+                    t_init = time.time()
+                    self.utils.accumulate_pair_products(M, S, pairs, g0==0)
+                    self.timers['fNL_summation'] += time.time()-t_init
+                    del S
+
+                # Contract with the dataset maps
+                for g0 in range(0, N_data, group_size):
+                    D = maps_by_block(data_lms[g0:g0+group_size])
+                    out3 = np.zeros((D.shape[1], len(term_legs))); out1 = np.zeros((D.shape[1], len(term_legs)))
+                    t_init = time.time()
+                    self.utils.contract_numerator_terms(D, M, term_legs, term_pairs, out3, out1)
+                    self.timers['fNL_summation'] += time.time()-t_init
+                    sum3[g0:g0+D.shape[1],:,ir] += out3
+                    sum1[g0:g0+D.shape[1],:,ir] += out1
+                    del D
+                del M
+            if checkpoint is not None:
+                np.savez(checkpoint+'.tmp.npz', sum3=sum3, sum1=sum1, ir_done=ir, N_sims=N_sims)
+                os.replace(checkpoint+'.tmp.npz', checkpoint)
+
+        # Assemble numerators, weighting by the radial integration weights
+        b3_num = np.zeros((N_data, self.total_size))
+        b1_num = np.zeros((N_data, self.total_size))
+        for t in set(term_temp):
+            sel = np.asarray(term_temp)==t
+            for idata in range(N_data):
+                np.add.at(b3_num[idata], term_out[sel], term_coef[sel]*(sum3[idata][sel]@self.r_weights[t]))
+                np.add.at(b1_num[idata], term_out[sel], -term_coef[sel]/N_sims*(sum1[idata][sel]@self.r_weights[t]))
+
+        # ISW-lensing template, summing products of bias-simulation maps in pixel space
+        if isw_index is not None:
+            A0, A1, B0, B1, B2, C0, C2 = [np.zeros(self.base.Npix, dtype=np.complex128) for _ in range(7)]
+            for h_lm in sim_lms:
+                u, v, w = self._compute_lensing_U_map(h_lm), self._compute_lensing_V_map(h_lm), self._compute_isw_V_map(h_lm)
+                t_init = time.time()
+                A0 += v[0].conjugate()*w
+                B0 += u[0]*w
+                C0 += 2.*u[0]*v[0].conjugate()
+                if len(u)>1:
+                    uP = u[1]+1.0j*u[2]
+                    A1 += v[1].conjugate()*w-v[2].conjugate()*w.conjugate()
+                    B1 += uP*w
+                    B2 += uP*w.conjugate()
+                    C0 += uP*v[1].conjugate()
+                    C2 += uP*v[2].conjugate()
+                self.timers['lensing_summation'] += time.time()-t_init
+            for idata, h_lm in enumerate(data_lms):
+                u, v, w = self._compute_lensing_U_map(h_lm), self._compute_lensing_V_map(h_lm), self._compute_isw_V_map(h_lm)
+                t_init = time.time()
+                b3_num[idata, isw_index] = 0.5*isw_bispectrum_sum(u, v, w, self.base.nthreads)*self.base.A_pix
+                summ = np.sum(np.real(2.*u[0]*A0 + 2.*B0*v[0].conjugate() + C0*w))
+                if len(u)>1:
+                    summ += np.sum(np.real((u[1]+1.0j*u[2])*A1 + B1*v[1].conjugate() - B2*v[2].conjugate() - C2*w.conjugate()))
+                b1_num[idata, isw_index] = -0.5*summ*self.base.A_pix/N_sims
+                self.timers['lensing_summation'] += time.time()-t_init
+
+        return b3_num+b1_num, b3_num
 
     ### OPTIMIZATION
     @_timer_func('optimization')
